@@ -5,6 +5,8 @@ use chrono::Local;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs::{self, File};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -70,11 +72,16 @@ fn create_task(
         // 有 log_path 则用作日志文件
         let log = File::create(log_path)?;
 
-        child = process::Command::new("sh")
+        let mut command_builder = process::Command::new("sh");
+        command_builder
             .arg("-c")
             .arg(command)
             .current_dir(current_dir)
-            .envs(envs)
+            .envs(envs);
+        // 每个任务使用独立的 process group，kill 时才能回收 shell 及其子进程。
+        #[cfg(unix)]
+        command_builder.as_std_mut().process_group(0);
+        child = command_builder
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .spawn()?;
@@ -84,11 +91,16 @@ fn create_task(
         // 创建临时文件
         let log = NamedTempFile::new_in("/tmp/rtx")?;
 
-        child = process::Command::new("sh")
+        let mut command_builder = process::Command::new("sh");
+        command_builder
             .arg("-c")
             .arg(command)
             .current_dir(current_dir)
-            .envs(envs)
+            .envs(envs);
+        // 每个任务使用独立的 process group，kill 时才能回收 shell 及其子进程。
+        #[cfg(unix)]
+        command_builder.as_std_mut().process_group(0);
+        child = command_builder
             .stdout(Stdio::from(log.reopen()?))
             .stderr(Stdio::from(log.reopen()?))
             .spawn()?;

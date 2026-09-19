@@ -120,8 +120,13 @@ pub async fn kill_task(
             "The task PID is too big!".to_string(),
         ));
     };
-    let pid = Pid::from_raw(pid);
-    kill(pid, Signal::SIGTERM).map_err(|e| ServerError::InternalError(e.to_string()))
+    // Tasks are spawned as process-group leaders. A negative PID targets the
+    // whole process group, preventing shell children from surviving `kill`.
+    let process_group = pid
+        .checked_neg()
+        .ok_or_else(|| ServerError::InternalError("The task PID cannot be negated".to_string()))?;
+    kill(Pid::from_raw(process_group), Signal::SIGTERM)
+        .map_err(|e| ServerError::InternalError(e.to_string()))
 }
 
 pub async fn list_tasks(State(state): State<Arc<ServerState>>) -> Json<ListTaskResponse> {
@@ -447,10 +452,10 @@ mod tests {
                 task_action: TaskAction::Complete,
             });
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
-            let mut child = process::Command::new("sh")
-                .arg("-c")
-                .arg("sleep 10")
-                .spawn()?;
+            let mut command_builder = process::Command::new("sh");
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(command_builder.as_std_mut(), 0);
+            let mut child = command_builder.arg("-c").arg("sleep 10").spawn()?;
             let task = Task {
                 status: TaskStatus::Running,
                 command: "sleep 10".into(),
