@@ -71,12 +71,12 @@ pub struct DoTaskMode {
     /// Get information of task
     #[arg(short, value_name = "ID")]
     pub info: Option<u32>,
-    /// Cat log of task
-    #[arg(short, value_name = "ID")]
-    pub cat: Option<u32>,
-    /// Tail log of task
-    #[arg(short, value_name = "ID")]
-    pub tail: Option<u32>,
+    /// Cat log of task（省略 ID 时取最新的运行中任务）
+    #[arg(short, value_name = "ID", num_args = 0..=1)]
+    pub cat: Option<Option<u32>>,
+    /// Tail log of task（省略 ID 时取最新的运行中任务）
+    #[arg(short, value_name = "ID", num_args = 0..=1)]
+    pub tail: Option<Option<u32>>,
     /// Remove a task
     #[arg(short, value_name = "ID")]
     pub remove: Option<u32>,

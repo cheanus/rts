@@ -1,6 +1,7 @@
 use crate::errors::ServerError;
 use crate::server::scheme::{
     ConfigureRequest, ListTaskResponse, PushTaskRequest, RemoveTaskRequest, TaskIdRequest,
+    TaskInfoResponse,
 };
 use crate::server::state::{ChannelMessage, ServerState, Task, TaskAction, TaskStatus};
 use axum::Json;
@@ -88,15 +89,22 @@ pub async fn remove_task(
 pub async fn get_task_info(
     State(state): State<Arc<ServerState>>,
     Query(request): Query<TaskIdRequest>,
-) -> Result<Json<Task>, ServerError> {
-    let tasks = state.tasks.lock().await;
-    match tasks.get(&request.task_id) {
-        Some(task) => Ok(Json(task.clone())),
-        None => Err(ServerError::InvalidParams(format!(
-            "No task with ID {}",
-            request.task_id
-        ))),
-    }
+) -> Result<Json<TaskInfoResponse>, ServerError> {
+    let task = {
+        let tasks = state.tasks.lock().await;
+        tasks.get(&request.task_id).cloned().ok_or_else(|| {
+            ServerError::InvalidParams(format!("No task with ID {}", request.task_id))
+        })?
+    };
+    // 该任务当前占用的 GPU，来自调度器的显存预留表
+    let gpu_ids = state
+        .gpu_allocations
+        .lock()
+        .await
+        .get(&request.task_id)
+        .map(|pairs| pairs.iter().map(|(idx, _)| *idx).collect())
+        .unwrap_or_default();
+    Ok(Json(TaskInfoResponse { task, gpu_ids }))
 }
 
 pub async fn kill_task(
@@ -196,14 +204,11 @@ mod tests {
         use std::error::Error;
         use std::path::PathBuf;
         use std::str::FromStr;
-        use tokio::sync::watch;
+        use tokio::sync::mpsc;
 
         #[tokio::test]
         async fn test_push_task() -> Result<(), Box<dyn Error>> {
-            let (tx, mut rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, mut rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             let request = PushTaskRequest {
                 label: Some("test".to_string()),
@@ -229,8 +234,10 @@ mod tests {
                 assert_eq!(task0.current_dir, request.current_dir);
                 assert_eq!(task0.envs, request.envs);
             }
-            rx.changed().await?;
-            let message = *rx.borrow();
+            let message = rx
+                .recv()
+                .await
+                .expect("channel should carry a Run trigger");
             assert_eq!(
                 message,
                 ChannelMessage {
@@ -243,10 +250,7 @@ mod tests {
 
         #[tokio::test]
         async fn test_push_task_invalid_dependency() -> Result<(), Box<dyn Error>> {
-            let (tx, _rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             // Request with a dependency ID that doesn't exist (999)
             let request = PushTaskRequest {
@@ -272,10 +276,7 @@ mod tests {
 
         #[tokio::test]
         async fn test_push_task_gpu_no_gpu_available() -> Result<(), Box<dyn Error>> {
-            let (tx, _rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             let request = PushTaskRequest {
                 label: None,
@@ -304,16 +305,13 @@ mod tests {
 
     mod remove_tests {
         use super::super::*;
-        use crate::server::state::{ChannelMessage, Task, TaskAction, TaskStatus};
+        use crate::server::state::{ChannelMessage, Task, TaskStatus};
         use std::error::Error;
-        use tokio::sync::watch;
+        use tokio::sync::mpsc;
 
         #[tokio::test]
         async fn test_remove_running_task() -> Result<(), Box<dyn Error>> {
-            let (tx, _rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             {
                 let task = Task {
@@ -338,10 +336,7 @@ mod tests {
 
         #[tokio::test]
         async fn test_remove_unrun_task() -> Result<(), Box<dyn Error>> {
-            let (tx, _rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             {
                 let task = Task {
@@ -366,10 +361,7 @@ mod tests {
 
         #[tokio::test]
         async fn test_remove_all_task() -> Result<(), Box<dyn Error>> {
-            let (tx, _rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             {
                 let mut tasks = state.tasks.lock().await;
@@ -409,17 +401,14 @@ mod tests {
 
     mod info_tests {
         use super::super::*;
-        use crate::server::state::{ChannelMessage, TaskAction, TaskStatus};
+        use crate::server::state::{ChannelMessage, TaskStatus};
         use std::error::Error;
         use std::path::PathBuf;
-        use tokio::sync::watch;
+        use tokio::sync::mpsc;
 
         #[tokio::test]
         async fn test_list_tasks() -> Result<(), Box<dyn Error>> {
-            let (tx, _rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             let task = Task {
                 status: TaskStatus::Running,
@@ -433,24 +422,23 @@ mod tests {
             }
             let Json(result) =
                 get_task_info(State(state), Query(TaskIdRequest { task_id: 0 })).await?;
-            assert_eq!(result, task);
+            assert_eq!(result.task, task);
+            // 该任务没有通过调度器分配 GPU，占用列表应为空
+            assert!(result.gpu_ids.is_empty());
             Ok(())
         }
     }
 
     mod kill_tests {
         use super::super::*;
-        use crate::server::state::{ChannelMessage, Task, TaskAction, TaskStatus};
+        use crate::server::state::{ChannelMessage, Task, TaskStatus};
         use std::error::Error;
         use tokio::process;
-        use tokio::sync::watch;
+        use tokio::sync::mpsc;
 
         #[tokio::test]
         async fn test_list_tasks() -> Result<(), Box<dyn Error>> {
-            let (tx, _rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             let mut command_builder = process::Command::new("sh");
             #[cfg(unix)]
@@ -476,17 +464,14 @@ mod tests {
 
     mod list_tests {
         use super::super::*;
-        use crate::server::state::{ChannelMessage, Task, TaskAction, TaskStatus};
+        use crate::server::state::{ChannelMessage, Task, TaskStatus};
         use std::error::Error;
         use std::{collections::BTreeMap, path::PathBuf};
-        use tokio::sync::watch;
+        use tokio::sync::mpsc;
 
         #[tokio::test]
         async fn test_list_tasks() -> Result<(), Box<dyn Error>> {
-            let (tx, _rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             let mut tasks = BTreeMap::new();
             tasks.insert(
@@ -520,14 +505,11 @@ mod tests {
         use super::super::*;
         use crate::server::state::{ChannelMessage, TaskAction};
         use std::error::Error;
-        use tokio::sync::watch;
+        use tokio::sync::mpsc;
 
         #[tokio::test]
         async fn test_configure() -> Result<(), Box<dyn Error>> {
-            let (tx, mut rx) = watch::channel(ChannelMessage {
-                task_id: None,
-                task_action: TaskAction::Complete,
-            });
+            let (tx, mut rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             let request = ConfigureRequest {
                 num_slots: Some(2),
@@ -536,10 +518,12 @@ mod tests {
             };
             configure(State(Arc::clone(&state)), Json(request)).await?;
             assert_eq!(*state.num_slots.lock().await, 2);
-            rx.changed().await?;
-            let message = rx.borrow();
+            let message = rx
+                .recv()
+                .await
+                .expect("channel should carry a Run trigger");
             assert_eq!(
-                *message,
+                message,
                 ChannelMessage {
                     task_id: None,
                     task_action: TaskAction::Run,

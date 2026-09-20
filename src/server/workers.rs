@@ -14,11 +14,11 @@ use tempfile::NamedTempFile;
 use tokio::process;
 use tokio::sync::{
     MutexGuard,
-    watch::{Receiver, Sender},
+    mpsc::{UnboundedReceiver, UnboundedSender},
 };
 use tokio::time::{self, Duration};
 
-fn send_task_action(tx: &Sender<ChannelMessage>, task_id: u32, task_action: TaskAction) {
+fn send_task_action(tx: &UnboundedSender<ChannelMessage>, task_id: u32, task_action: TaskAction) {
     let _ = tx.send(ChannelMessage {
         task_id: Some(task_id),
         task_action,
@@ -57,7 +57,7 @@ fn create_task(
     log_path: &Option<PathBuf>,
     current_dir: &PathBuf,
     envs: &HashMap<String, String>,
-    tx: Sender<ChannelMessage>,
+    tx: UnboundedSender<ChannelMessage>,
 ) -> Result<(Option<u32>, PathBuf), Box<dyn Error>> {
     // 创建 /tmp/rtx/ 临时目录
     if let Err(e) = fs::create_dir_all("/tmp/rtx") {
@@ -136,7 +136,7 @@ async fn try_create_tasks(
     mut used_slots: MutexGuard<'_, u32>,
     num_slots: u32,
     mut tasks: MutexGuard<'_, BTreeMap<u32, Task>>,
-    tx: &Sender<ChannelMessage>,
+    tx: &UnboundedSender<ChannelMessage>,
     state: &Arc<ServerState>,
 ) {
     for (task_id, task) in tasks.iter_mut() {
@@ -148,7 +148,7 @@ async fn try_create_task(
     num_slots: u32,
     task_id: u32,
     task: &mut Task,
-    tx: &Sender<ChannelMessage>,
+    tx: &UnboundedSender<ChannelMessage>,
     state: &Arc<ServerState>,
 ) {
     // 槽位满则 return
@@ -258,23 +258,71 @@ async fn try_create_task(
     }
 }
 
+fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // 非 Linux 平台没有 /proc，退化为「视为存活」，不做对账。
+        let _ = pid;
+        true
+    }
+}
+
+/// 回收「pid 已消失但仍标记为 Running」的任务。
+///
+/// 正常退出会通过 channel 通知调度器；这里是兜底，防止通知丢失后任务永久停在
+/// Running 并占着槽位与显存预留，外部表现就是「rts 说在跑、GPU 上却没活干」。
+async fn reconcile_dead_tasks(state: &Arc<ServerState>) {
+    let mut tasks = state.tasks.lock().await;
+    let dead: Vec<u32> = tasks
+        .iter()
+        .filter(|(_, task)| task.status == TaskStatus::Running)
+        .filter(|(_, task)| task.pid.map(process_alive) == Some(false))
+        .map(|(task_id, _)| *task_id)
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    let num_slots = *state.num_slots.lock().await;
+    let mut used_slots = state.used_slots.lock().await;
+    for task_id in dead {
+        let Some(task) = tasks.get_mut(&task_id) else {
+            continue;
+        };
+        task.status = TaskStatus::Failed;
+        task.exit_code = Some(-1);
+        task.end_time = Some(Local::now());
+        let status = task.status;
+        let required = task.required.clone();
+        *used_slots = used_slots.saturating_sub(1);
+        state.gpu_allocations.lock().await.remove(&task_id);
+        update_required_status(task_id, status, &required, &mut tasks);
+        eprintln!("Task {task_id} pid is gone but status was Running; slot reclaimed");
+    }
+    try_create_tasks(used_slots, num_slots, tasks, &state.tx, state).await;
+}
+
 pub async fn rx_worker(
-    tx: Sender<ChannelMessage>,
-    mut rx: Receiver<ChannelMessage>,
+    tx: UnboundedSender<ChannelMessage>,
+    mut rx: UnboundedReceiver<ChannelMessage>,
     state: Arc<ServerState>,
 ) -> Result<(), std::io::Error> {
     let mut tick = time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
             biased;
-            result = rx.changed() => {
-                if result.is_err() {
+            message = rx.recv() => {
+                // recv 返回 None 表示所有发送端都已销毁，此时退出循环。
+                let Some(message) = message else {
                     break;
-                }
+                };
                 let ChannelMessage {
                     task_id,
                     task_action,
-                } = *rx.borrow();
+                } = message;
 
                 let mut tasks = state.tasks.lock().await;
                 let num_slots = *state.num_slots.lock().await;
@@ -323,6 +371,9 @@ pub async fn rx_worker(
                 }
             }
             _ = tick.tick() => {
+                // 兜底对账：Running 任务的 pid 若已消失，说明退出通知丢失，
+                // 直接回收槽位与显存预留，避免任务永久停在 Running。
+                reconcile_dead_tasks(&state).await;
                 if state.gpu_infos.is_empty() {
                     continue;
                 }
@@ -350,7 +401,7 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use std::time::Duration;
-    use tokio::sync::watch;
+    use tokio::sync::mpsc;
     use tokio::time::{self, timeout};
 
     async fn get_tasks<'a>(state: &'a Arc<ServerState>) -> MutexGuard<'a, BTreeMap<u32, Task>> {
@@ -398,10 +449,7 @@ mod tests {
 
     fn init_worker(num_slots: u32) -> Arc<ServerState> {
         // 创建信道
-        let (tx, rx) = watch::channel(ChannelMessage {
-            task_id: None,
-            task_action: TaskAction::Complete,
-        });
+        let (tx, rx) = mpsc::unbounded_channel::<ChannelMessage>();
         // 创建全局 state
         let server_state = ServerState::new(num_slots, None, vec![], tx.clone());
         let state = Arc::new(server_state);
@@ -533,6 +581,41 @@ mod tests {
             let tasks_now = get_tasks(&state).await;
             assert_eq!(tasks_now.get(&3).unwrap().status, TaskStatus::Pending);
         }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_simultaneous_completions_release_all_slots() -> Result<(), Box<dyn Error>> {
+        // 回归测试：旧实现用 tokio::sync::watch 单槽通道传递进程状态，五个任务
+        // 几乎同时结束时只有最后一条通知会被收到，先结束的任务会永久停在 Running
+        // 并继续占着槽位。改成无界 mpsc 后，五个槽位都应归还。
+        let state = init_worker(5);
+
+        for task_id in 0..5 {
+            state
+                .push_task(
+                    Task {
+                        command: "sleep 0.05".to_string(),
+                        log_path: Some(PathBuf::from(format!(
+                            "/tmp/rtx/test_simultaneous_{task_id}"
+                        ))),
+                        current_dir: PathBuf::from_str("/")?,
+                        ..Default::default()
+                    },
+                    &[],
+                )
+                .await?;
+        }
+
+        for task_id in 0..5 {
+            wait_for_status(&state, task_id, TaskStatus::Completed).await;
+        }
+        assert_eq!(
+            *state.used_slots.lock().await,
+            0,
+            "所有任务结束后槽位应全部归还"
+        );
 
         Ok(())
     }

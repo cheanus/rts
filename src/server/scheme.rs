@@ -37,6 +37,15 @@ pub struct TaskIdRequest {
     pub task_id: u32,
 }
 
+/// /tasks/info 的响应：任务详情，外加该任务当前占用的 GPU 列表。
+///
+/// 单独包一层，是为了让 CLI 不必再去解析 /tasks/list 里的分配表。
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct TaskInfoResponse {
+    pub task: Task,
+    pub gpu_ids: Vec<u32>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct RemoveTaskRequest {
     pub task_id: u32,

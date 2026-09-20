@@ -2,7 +2,7 @@ use crate::errors::ServerError;
 use chrono::{DateTime, Local};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use tokio::sync::{Mutex, watch::Sender};
+use tokio::sync::{Mutex, mpsc::UnboundedSender};
 
 /// GPU 硬件信息（启动时通过 NVML 发现，之后不变）
 #[derive(Clone, Debug)]
@@ -24,7 +24,7 @@ pub struct ServerState {
     pub used_slots: Mutex<u32>,
     pub tasks: Mutex<BTreeMap<u32, Task>>,
     task_id_counter: Mutex<u32>,
-    pub tx: Sender<ChannelMessage>,
+    pub tx: UnboundedSender<ChannelMessage>,
     pub nvml: Option<nvml_wrapper::Nvml>,
     pub gpu_infos: Vec<GpuInfo>,
     pub gpu_ids: Mutex<Vec<u32>>,
@@ -37,7 +37,7 @@ impl ServerState {
         num_slots: u32,
         nvml: Option<nvml_wrapper::Nvml>,
         gpu_infos: Vec<GpuInfo>,
-        tx: Sender<ChannelMessage>,
+        tx: UnboundedSender<ChannelMessage>,
     ) -> Self {
         let gpu_ids = gpu_infos.iter().map(|g| g.index).collect();
         ServerState {
