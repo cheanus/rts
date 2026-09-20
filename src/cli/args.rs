@@ -80,7 +80,7 @@ pub struct DoTaskMode {
     /// Remove a task
     #[arg(short, value_name = "ID")]
     pub remove: Option<u32>,
-    /// Clear all tasks
+    /// Clear finished tasks (Completed / Failed); never touches Pending / Running
     #[arg(short = 'C')]
     pub clear: bool,
     /// Kill a task

@@ -335,6 +335,29 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn test_clear_finished_keeps_pending_and_running() -> Result<(), Box<dyn Error>> {
+            let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
+            let state = Arc::new(ServerState::new(1, None, vec![], tx));
+            {
+                let mut tasks = state.tasks.lock().await;
+                tasks.insert(0, Task { status: TaskStatus::Completed, command: "a".into(), ..Default::default() });
+                tasks.insert(1, Task { status: TaskStatus::Failed, command: "b".into(), ..Default::default() });
+                tasks.insert(2, Task { status: TaskStatus::Pending, command: "c".into(), ..Default::default() });
+                tasks.insert(3, Task { status: TaskStatus::Running, command: "d".into(), ..Default::default() });
+            }
+            remove_task(
+                State(state.clone()),
+                Query(RemoveTaskRequest { task_id: 0, is_all: true }),
+            )
+            .await?;
+            let tasks = state.tasks.lock().await;
+            assert_eq!(tasks.len(), 2, "-C must keep Pending and Running only");
+            assert!(tasks.get(&2).is_some(), "Pending survived");
+            assert!(tasks.get(&3).is_some(), "Running survived");
+            Ok(())
+        }
+
+        #[tokio::test]
         async fn test_remove_unrun_task() -> Result<(), Box<dyn Error>> {
             let (tx, _rx) = mpsc::unbounded_channel::<ChannelMessage>();
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
