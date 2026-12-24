@@ -3,8 +3,8 @@ pub mod args;
 use crate::cli::args::DoTaskMode;
 use crate::errors::CliError;
 use crate::server::scheme::{
-    ConfigureRequest, ListTaskResponse, PushTaskRequest, RemoveTaskRequest, TaskIdRequest,
-    TaskInfoResponse,
+    ConfigureRequest, ConfigureResponse, ListTaskResponse, PushTaskRequest, RemoveTaskRequest,
+    TaskIdRequest, TaskInfoResponse,
 };
 use crate::server::state::{Task, TaskStatus};
 use std::env;
@@ -385,12 +385,31 @@ impl RtsClient {
         gpu_ids: Option<Vec<u32>>,
         gpu_threshold: Option<f64>,
     ) -> Result<(), CliError> {
+        if num_slots.is_none() && gpu_ids.is_none() && gpu_threshold.is_none() {
+            return self.show_configuration().await;
+        }
         let data = ConfigureRequest {
             num_slots,
             gpu_ids,
             gpu_threshold,
         };
         self.post_success("/configure", &data).await
+    }
+
+    pub async fn show_configuration(&self) -> Result<(), CliError> {
+        let config: ConfigureResponse = self.get_json("/configure").await?;
+        println!("Slots (-S): {}", config.num_slots);
+        println!(
+            "GPU pool (-G): [{}]",
+            config
+                .gpu_ids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!("GPU free memory threshold (-T): {}", config.gpu_threshold);
+        Ok(())
     }
 }
 
@@ -468,7 +487,13 @@ mod tests {
         assert!(status_rank(TaskStatus::Pending) < status_rank(TaskStatus::Completed));
         assert!(status_rank(TaskStatus::Completed) < status_rank(TaskStatus::Failed));
         // Killed / Skipped 并入失败组
-        assert_eq!(status_rank(TaskStatus::Killed), status_rank(TaskStatus::Failed));
-        assert_eq!(status_rank(TaskStatus::Skipped), status_rank(TaskStatus::Failed));
+        assert_eq!(
+            status_rank(TaskStatus::Killed),
+            status_rank(TaskStatus::Failed)
+        );
+        assert_eq!(
+            status_rank(TaskStatus::Skipped),
+            status_rank(TaskStatus::Failed)
+        );
     }
 }

@@ -23,6 +23,14 @@ pub struct ConfigureRequest {
     pub gpu_threshold: Option<f64>,
 }
 
+/// 当前可修改的服务器配置。
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ConfigureResponse {
+    pub num_slots: u32,
+    pub gpu_ids: Vec<u32>,
+    pub gpu_threshold: f64,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ListTaskResponse {
     pub num_slots: u32,

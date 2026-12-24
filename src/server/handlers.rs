@@ -1,7 +1,7 @@
 use crate::errors::ServerError;
 use crate::server::scheme::{
-    ConfigureRequest, ListTaskResponse, PushTaskRequest, RemoveTaskRequest, TaskIdRequest,
-    TaskInfoResponse,
+    ConfigureRequest, ConfigureResponse, ListTaskResponse, PushTaskRequest, RemoveTaskRequest,
+    TaskIdRequest, TaskInfoResponse,
 };
 use crate::server::state::{ChannelMessage, ServerState, Task, TaskAction, TaskStatus};
 use axum::Json;
@@ -153,6 +153,14 @@ pub async fn list_tasks(State(state): State<Arc<ServerState>>) -> Json<ListTaskR
     Json(list_tasks_json)
 }
 
+pub async fn get_configuration(State(state): State<Arc<ServerState>>) -> Json<ConfigureResponse> {
+    Json(ConfigureResponse {
+        num_slots: *state.num_slots.lock().await,
+        gpu_ids: state.gpu_ids.lock().await.clone(),
+        gpu_threshold: *state.gpu_mem_threshold.lock().await,
+    })
+}
+
 pub async fn configure(
     State(state): State<Arc<ServerState>>,
     Json(request): Json<ConfigureRequest>,
@@ -162,9 +170,15 @@ pub async fn configure(
         state.set_num_slots(num_slots).await?;
         sent = true;
     }
-    if let Some(ref gpu_ids) = request.gpu_ids {
-        let max_index = state.gpu_infos.last().map(|g| g.index).unwrap_or(0);
-        if gpu_ids.iter().any(|id| *id > max_index) {
+    if let Some(mut gpu_ids) = request.gpu_ids {
+        // 空列表对应 CLI 单独使用 -G，恢复启动时发现的全部显卡。
+        if gpu_ids.is_empty() {
+            gpu_ids = state.gpu_infos.iter().map(|g| g.index).collect();
+        }
+        if gpu_ids
+            .iter()
+            .any(|id| !state.gpu_infos.iter().any(|g| g.index == *id))
+        {
             return Err(ServerError::InvalidParams("GPU ID out of range".into()));
         }
         // 释放不再属于池的 GPU 上的分配
@@ -234,10 +248,7 @@ mod tests {
                 assert_eq!(task0.current_dir, request.current_dir);
                 assert_eq!(task0.envs, request.envs);
             }
-            let message = rx
-                .recv()
-                .await
-                .expect("channel should carry a Run trigger");
+            let message = rx.recv().await.expect("channel should carry a Run trigger");
             assert_eq!(
                 message,
                 ChannelMessage {
@@ -340,14 +351,45 @@ mod tests {
             let state = Arc::new(ServerState::new(1, None, vec![], tx));
             {
                 let mut tasks = state.tasks.lock().await;
-                tasks.insert(0, Task { status: TaskStatus::Completed, command: "a".into(), ..Default::default() });
-                tasks.insert(1, Task { status: TaskStatus::Failed, command: "b".into(), ..Default::default() });
-                tasks.insert(2, Task { status: TaskStatus::Pending, command: "c".into(), ..Default::default() });
-                tasks.insert(3, Task { status: TaskStatus::Running, command: "d".into(), ..Default::default() });
+                tasks.insert(
+                    0,
+                    Task {
+                        status: TaskStatus::Completed,
+                        command: "a".into(),
+                        ..Default::default()
+                    },
+                );
+                tasks.insert(
+                    1,
+                    Task {
+                        status: TaskStatus::Failed,
+                        command: "b".into(),
+                        ..Default::default()
+                    },
+                );
+                tasks.insert(
+                    2,
+                    Task {
+                        status: TaskStatus::Pending,
+                        command: "c".into(),
+                        ..Default::default()
+                    },
+                );
+                tasks.insert(
+                    3,
+                    Task {
+                        status: TaskStatus::Running,
+                        command: "d".into(),
+                        ..Default::default()
+                    },
+                );
             }
             remove_task(
                 State(state.clone()),
-                Query(RemoveTaskRequest { task_id: 0, is_all: true }),
+                Query(RemoveTaskRequest {
+                    task_id: 0,
+                    is_all: true,
+                }),
             )
             .await?;
             let tasks = state.tasks.lock().await;
@@ -541,10 +583,7 @@ mod tests {
             };
             configure(State(Arc::clone(&state)), Json(request)).await?;
             assert_eq!(*state.num_slots.lock().await, 2);
-            let message = rx
-                .recv()
-                .await
-                .expect("channel should carry a Run trigger");
+            let message = rx.recv().await.expect("channel should carry a Run trigger");
             assert_eq!(
                 message,
                 ChannelMessage {
@@ -554,5 +593,97 @@ mod tests {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::*;
+    use crate::server::state::GpuInfo;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn configuration_round_trip() -> Result<(), ServerError> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // 使用不连续索引，确保重置只包含实际发现的显卡。
+        let infos = [0, 2]
+            .into_iter()
+            .map(|index| GpuInfo {
+                index,
+                total_memory_bytes: 1024,
+            })
+            .collect();
+        let state = Arc::new(ServerState::new(5, None, infos, tx));
+        configure(
+            State(state.clone()),
+            Json(ConfigureRequest {
+                num_slots: Some(3),
+                gpu_ids: Some(vec![2]),
+                gpu_threshold: Some(0.9),
+            }),
+        )
+        .await?;
+        let Json(config) = get_configuration(State(state.clone())).await;
+        assert_eq!(config.num_slots, 3);
+        assert_eq!(config.gpu_ids, vec![2]);
+        assert_eq!(config.gpu_threshold, 0.9);
+        assert!(rx.try_recv().is_ok());
+        // 查询不会触发调度。
+        assert!(rx.try_recv().is_err());
+
+        configure(
+            State(state.clone()),
+            Json(ConfigureRequest {
+                num_slots: Some(4),
+                gpu_ids: None,
+                gpu_threshold: None,
+            }),
+        )
+        .await?;
+        assert_eq!(*state.gpu_ids.lock().await, vec![2]);
+        configure(
+            State(state.clone()),
+            Json(ConfigureRequest {
+                num_slots: None,
+                gpu_ids: Some(vec![]),
+                gpu_threshold: None,
+            }),
+        )
+        .await?;
+        let Json(config) = get_configuration(State(state.clone())).await;
+        assert_eq!(config.gpu_ids, vec![0, 2]);
+        assert_eq!(config.num_slots, 4);
+        assert_eq!(config.gpu_threshold, 0.9);
+        assert!(
+            configure(
+                State(state),
+                Json(ConfigureRequest {
+                    num_slots: None,
+                    gpu_ids: Some(vec![1]),
+                    gpu_threshold: None,
+                })
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_without_gpus() -> Result<(), ServerError> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let state = Arc::new(ServerState::new(1, None, vec![], tx));
+        configure(
+            State(state.clone()),
+            Json(ConfigureRequest {
+                num_slots: None,
+                gpu_ids: Some(vec![]),
+                gpu_threshold: None,
+            }),
+        )
+        .await?;
+        let Json(config) = get_configuration(State(state)).await;
+        assert!(config.gpu_ids.is_empty());
+        Ok(())
     }
 }

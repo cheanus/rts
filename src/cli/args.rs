@@ -51,13 +51,13 @@ pub enum Commands {
         mode: DoTaskMode,
     },
 
-    /// Configure the RTS server
+    /// 查看当前配置，或修改 RTS 服务器配置
     Config {
         /// 设置最大并行任务数
         #[arg(short = 'S')]
         num_slots: Option<u32>,
-        /// 设置可管理的 GPU 索引（逗号分隔），如 -G 0,1
-        #[arg(short = 'G', value_delimiter = ',', value_name = "IDS")]
+        /// 设置 GPU 池（逗号分隔）；单独 -G 恢复全部显卡
+        #[arg(short = 'G', value_delimiter = ',', value_name = "IDS", num_args = 0..=1)]
         gpu_ids: Option<Vec<u32>>,
         /// 设置 GPU 空闲显存阈值（0.0 ~ 1.0），默认 0.98
         #[arg(short = 'T', value_name = "THRESHOLD")]
@@ -97,4 +97,36 @@ pub struct DependTaskMode {
     /// The job will be run after the job of given IDs ends.
     #[arg(short, value_name = "ID,...", value_delimiter = ',')]
     pub delay: Option<Vec<u32>>,
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn config_gpu_pool_options() {
+        for (args, expected, slots) in [
+            (vec!["rts", "config"], None, None),
+            (vec!["rts", "config", "-G"], Some(vec![]), None),
+            (vec!["rts", "config", "-G", "0,2"], Some(vec![0, 2]), None),
+            (
+                vec!["rts", "config", "-G", "-S", "5"],
+                Some(vec![]),
+                Some(5),
+            ),
+        ] {
+            let Args {
+                command:
+                    Some(Commands::Config {
+                        gpu_ids, num_slots, ..
+                    }),
+            } = Args::try_parse_from(args).unwrap()
+            else {
+                panic!("expected config")
+            };
+            assert_eq!(gpu_ids, expected);
+            assert_eq!(num_slots, slots);
+        }
+        assert!(Args::try_parse_from(["rts", "config", "-G", "bad"]).is_err());
+    }
 }

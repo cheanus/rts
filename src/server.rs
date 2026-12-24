@@ -46,7 +46,10 @@ pub async fn server(server_host: String) {
         .route("/tasks/remove", get(handlers::remove_task))
         .route("/tasks/push", post(handlers::push_task))
         .route("/tasks/kill", get(handlers::kill_task))
-        .route("/configure", post(handlers::configure))
+        .route(
+            "/configure",
+            get(handlers::get_configuration).post(handlers::configure),
+        )
         .with_state(state);
 
     let listener = TcpListener::bind(&server_host).await.unwrap_or_else(|e| {
