@@ -41,6 +41,7 @@ pub async fn server(server_host: String) {
 
     let app = Router::new()
         .route("/health", get(|| async { "Hello, World!" }))
+        .route("/tasks/edit", post(handlers::edit_tasks))
         .route("/tasks/info", get(handlers::get_task_info))
         .route("/tasks/list", get(handlers::list_tasks))
         .route("/tasks/remove", get(handlers::remove_task))

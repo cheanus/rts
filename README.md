@@ -35,3 +35,19 @@ rts config -G -S 5 -T 0.9   # 也可以组合设置
 省略某个选项会保持它的当前值。配置保存在内存中，服务重启后恢复默认值。
 HTTP 接口通过 `GET /configure` 查询配置，`POST /configure` 修改配置；
 其中 `gpu_ids: []` 表示恢复全部显卡，省略或传 `null` 则保持 GPU 池。
+
+## 查看和调整等待中的任务
+
+`rts list` 的 GPU 列显示已分配的设备，Request 列显示申请卡数和每卡显存。
+`default` 使用服务器阈值，`-` 表示没有申请 GPU。详情显示当前等待原因，显存判断同时计入 RTS 预留量。
+
+```bash
+rts do -i 42
+rts edit 42 -m 8
+rts edit 42,43 -G 2 -m 12
+rts edit 42 -l new-name
+```
+
+显存单位为 GiB。给 CPU 任务添加显存要求时需同时指定 GPU 数量。
+仅允许编辑 Pending 任务。批量修改一次校验，任一项无效则整批不变。
+成功后立即触发调度，任务 ID、排队位置、依赖和未指定的参数保持原样。

@@ -41,6 +41,20 @@ pub enum Commands {
         gpu_mem: Option<f64>,
     },
 
+    /// 修改一个或多个 Pending 任务，全部成功或全部不改
+    Edit {
+        #[arg(value_delimiter = ',', value_name = "ID,...", required = true)]
+        ids: Vec<u32>,
+        /// GPU 数量
+        #[arg(short = 'G')]
+        gpu: Option<u32>,
+        /// 每张 GPU 最低空闲显存 (GiB)
+        #[arg(short = 'm')]
+        memory_gib: Option<f64>,
+        #[arg(short, long)]
+        label: Option<String>,
+    },
+
     /// List tasks
     List,
 

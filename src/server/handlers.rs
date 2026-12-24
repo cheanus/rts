@@ -11,6 +11,66 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::sync::Arc;
 
+pub async fn edit_tasks(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<super::scheme::EditRequest>,
+) -> Result<(), ServerError> {
+    use super::state::GpuRequirement;
+    use ServerError::InvalidParams;
+    if req.ids.is_empty() || (req.gpu.is_none() && req.memory_gib.is_none() && req.label.is_none())
+    {
+        return Err(InvalidParams(
+            "Provide task IDs and at least one of -G, -m or -l".into(),
+        ));
+    }
+    let bytes = req.memory_gib.map(|v| v * 1073741824.0);
+    if bytes.is_some_and(|b| !(1.0..u64::MAX as f64).contains(&b)) {
+        return Err(InvalidParams("Invalid memory in GiB".into()));
+    }
+    let mut tasks = state.tasks.lock().await;
+    let pool_size = state.gpu_ids.lock().await.len();
+    // Validate the entire batch under the scheduler lock before mutating it.
+    for id in &req.ids {
+        let task = tasks
+            .get(id)
+            .ok_or_else(|| InvalidParams(format!("Unknown task {id}")))?;
+        if task.status != TaskStatus::Pending {
+            return Err(InvalidParams(format!("Task {id} is not Pending")));
+        }
+        if let Some(n) = req.gpu {
+            if n == 0 || n as usize > pool_size {
+                return Err(InvalidParams(format!(
+                    "Requested {n} GPUs, pool size {pool_size}"
+                )));
+            }
+        } else if bytes.is_some() && task.gpu_requirement.is_none() {
+            return Err(InvalidParams(format!("Task {id} requires -G to add GPUs")));
+        }
+    }
+    state
+        .tx
+        .send(ChannelMessage {
+            task_id: None,
+            task_action: TaskAction::Run,
+        })
+        .map_err(|e| ServerError::InternalError(e.to_string()))?;
+    for id in req.ids {
+        let task = tasks.get_mut(&id).unwrap();
+        if let Some(label) = &req.label {
+            task.label = Some(label.clone());
+        }
+        if let Some(n) = req.gpu {
+            task.gpu_requirement
+                .get_or_insert_with(GpuRequirement::default)
+                .count = n;
+        }
+        if let Some(b) = bytes {
+            task.gpu_requirement.as_mut().unwrap().min_free_mem_bytes = Some(b as u64);
+        }
+    }
+    Ok(())
+}
+
 pub async fn push_task(
     State(state): State<Arc<ServerState>>,
     Json(request): Json<PushTaskRequest>,
@@ -104,7 +164,17 @@ pub async fn get_task_info(
         .get(&request.task_id)
         .map(|pairs| pairs.iter().map(|(idx, _)| *idx).collect())
         .unwrap_or_default();
-    Ok(Json(TaskInfoResponse { task, gpu_ids }))
+    let waiting = if task.status == TaskStatus::Pending {
+        Some(super::workers::waiting_reason(&state, &task).await)
+    } else {
+        None
+    };
+    Ok(Json(TaskInfoResponse {
+        task,
+        gpu_ids,
+        waiting,
+        default_threshold: Some(*state.gpu_mem_threshold.lock().await),
+    }))
 }
 
 pub async fn kill_task(
@@ -685,5 +755,59 @@ mod configuration_tests {
         let Json(config) = get_configuration(State(state)).await;
         assert!(config.gpu_ids.is_empty());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use crate::server::{scheme::EditRequest, state::GpuInfo};
+
+    #[tokio::test]
+    async fn batch_edit_is_atomic_and_wakes_scheduler() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(ServerState::new(
+            1,
+            None,
+            vec![GpuInfo {
+                index: 0,
+                total_memory_bytes: 8 << 30,
+            }],
+            tx,
+        ));
+        let mut tasks = state.tasks.lock().await;
+        tasks.insert(1, Task::default());
+        tasks.insert(
+            2,
+            Task {
+                status: TaskStatus::Running,
+                ..Default::default()
+            },
+        );
+        drop(tasks);
+        let edit = || {
+            edit_tasks(
+                State(state.clone()),
+                Json(EditRequest {
+                    ids: vec![1, 2],
+                    gpu: Some(1),
+                    memory_gib: Some(2.5),
+                    label: Some("new".into()),
+                }),
+            )
+        };
+        assert!(edit().await.is_err());
+        assert!(state.tasks.lock().await[&1].label.is_none());
+        assert!(rx.try_recv().is_err());
+        state.tasks.lock().await.get_mut(&2).unwrap().status = TaskStatus::Pending;
+        edit().await.unwrap();
+        assert_eq!(rx.try_recv().unwrap().task_action, TaskAction::Run);
+        for task in state.tasks.lock().await.values() {
+            assert_eq!(task.label.as_deref(), Some("new"));
+            assert_eq!(
+                task.gpu_requirement.as_ref().unwrap().min_free_mem_bytes,
+                Some(5 << 29)
+            );
+        }
     }
 }

@@ -1,4 +1,13 @@
 use super::state::Task;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditRequest {
+    pub ids: Vec<u32>,
+    pub gpu: Option<u32>,
+    pub memory_gib: Option<f64>,
+    pub label: Option<String>,
+}
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -50,6 +59,9 @@ pub struct TaskIdRequest {
 /// 单独包一层，是为了让 CLI 不必再去解析 /tasks/list 里的分配表。
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct TaskInfoResponse {
+    #[serde(default)]
+    pub waiting: Option<String>,
+    pub default_threshold: Option<f64>,
     pub task: Task,
     pub gpu_ids: Vec<u32>,
 }

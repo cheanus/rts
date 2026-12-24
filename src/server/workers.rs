@@ -143,6 +143,85 @@ async fn try_create_tasks(
         try_create_task(&mut used_slots, num_slots, *task_id, task, tx, state).await;
     }
 }
+fn dependencies_ready(task: &Task) -> bool {
+    task.dependencies.values().all(|status| match status {
+        TaskStatus::Completed => true,
+        TaskStatus::Pending | TaskStatus::Running => false,
+        _ => task.not_safely_depends,
+    })
+}
+
+pub(super) async fn waiting_reason(state: &ServerState, task: &Task) -> String {
+    if !dependencies_ready(task) {
+        return "dependencies".into();
+    }
+    let slots = *state.num_slots.lock().await;
+    if *state.used_slots.lock().await >= slots {
+        return "no free slots".into();
+    }
+    let ready = "scheduler (resources currently available)";
+    match &task.gpu_requirement {
+        Some(req) => select_gpus(state, req)
+            .await
+            .err()
+            .unwrap_or_else(|| ready.into()),
+        None => ready.into(),
+    }
+}
+
+// Both diagnostics and scheduling account for reservations not yet visible in NVML.
+async fn select_gpus(
+    state: &ServerState,
+    req: &super::state::GpuRequirement,
+) -> Result<Vec<(u32, u64)>, String> {
+    let nvml = state.nvml.as_ref().ok_or("NVML unavailable")?;
+    let pool = state.gpu_ids.lock().await.clone();
+    if pool.len() < req.count as usize {
+        return Err(format!(
+            "insufficient GPUs (pool {}, need {})",
+            pool.len(),
+            req.count
+        ));
+    }
+    let threshold = *state.gpu_mem_threshold.lock().await;
+    let free = gpu::query_gpu_free_memory(nvml, &pool);
+    let allocations = state.gpu_allocations.lock().await;
+    let mut selected = Vec::new();
+    let mut peak = 0;
+    for g in &state.gpu_infos {
+        if !pool.contains(&g.index) {
+            continue;
+        }
+        let reserved: u64 = allocations
+            .values()
+            .flatten()
+            .filter(|(id, _)| *id == g.index)
+            .map(|(_, mem)| *mem)
+            .sum();
+        let available = free
+            .get(&g.index)
+            .copied()
+            .unwrap_or(0)
+            .min(g.total_memory_bytes.saturating_sub(reserved));
+        peak = peak.max(available);
+        let required = req
+            .min_free_mem_bytes
+            .unwrap_or((g.total_memory_bytes as f64 * threshold) as u64);
+        if available >= required {
+            selected.push((g.index, required));
+            if selected.len() == req.count as usize {
+                return Ok(selected);
+            }
+        }
+    }
+    Err(format!(
+        "insufficient GPU memory ({} of {} required GPUs eligible, max available {:.2} GiB)",
+        selected.len(),
+        req.count,
+        peak as f64 / 1073741824.0
+    ))
+}
+
 async fn try_create_task(
     used_slots: &mut MutexGuard<'_, u32>,
     num_slots: u32,
@@ -156,78 +235,15 @@ async fn try_create_task(
         return;
     }
     if task.status == TaskStatus::Pending {
-        // 检查依赖状态
-        if !task.not_safely_depends {
-            let is_dependence_over = task
-                .dependencies
-                .iter()
-                .all(|(_, s)| *s == TaskStatus::Completed);
-            if !is_dependence_over {
-                return;
-            }
+        if !dependencies_ready(task) {
+            return;
         }
-        // GPU 资源检查（共享分配模式）
-        let mut assigned_gpus: Vec<u32> = Vec::new();
-        if let Some(gpu_req) = &task.gpu_requirement {
-            let Some(nvml) = &state.nvml else {
-                return; // NVML 未初始化，GPU 任务无法运行
+        if let Some(req) = &task.gpu_requirement {
+            let Ok(selected) = select_gpus(state, req).await else {
+                return;
             };
-            let pool = state.gpu_ids.lock().await.clone();
-            let mut gpu_allocations = state.gpu_allocations.lock().await;
-            let threshold = *state.gpu_mem_threshold.lock().await;
-            // 查询空闲显存
-            let free_mem = gpu::query_gpu_free_memory(nvml, &pool);
-            // 找到满足共享条件的 GPU（允许同一 GPU 运行多个任务）
-            for gpu_info in &state.gpu_infos {
-                if !pool.contains(&gpu_info.index) {
-                    continue;
-                }
-                // 累加此 GPU 上所有运行中任务的预留显存
-                let mut reserved_on_gpu: u64 = 0;
-                for (_tid, gpu_list) in gpu_allocations.iter() {
-                    for (gpu_idx, reserved) in gpu_list.iter() {
-                        if *gpu_idx == gpu_info.index {
-                            reserved_on_gpu += *reserved;
-                        }
-                    }
-                }
-                // 查询 NVML 实际空闲
-                let nvml_free = free_mem.get(&gpu_info.index).copied().unwrap_or(0);
-                let nvml_used = gpu_info.total_memory_bytes.saturating_sub(nvml_free);
-                // effective_used = max(NVML 实际已用, 所有任务预留之和)
-                let effective_used = nvml_used.max(reserved_on_gpu);
-                let available = gpu_info.total_memory_bytes.saturating_sub(effective_used);
-                let required = match gpu_req.min_free_mem_bytes {
-                    Some(bytes) => bytes,
-                    None => (gpu_info.total_memory_bytes as f64 * threshold) as u64,
-                };
-                if available >= required {
-                    assigned_gpus.push(gpu_info.index);
-                }
-            }
-            if (assigned_gpus.len() as u32) < gpu_req.count {
-                return; // GPU 资源不足，保持 Pending
-            }
-            // 只取需要的数量
-            assigned_gpus.truncate(gpu_req.count as usize);
-            // 计算预留值（每张 GPU 为该任务预留的内存量）
-            let per_gpu_reserved = match gpu_req.min_free_mem_bytes {
-                Some(bytes) => bytes,
-                None => state
-                    .gpu_infos
-                    .iter()
-                    .find(|g| g.index == assigned_gpus[0])
-                    .map(|g| (g.total_memory_bytes as f64 * threshold) as u64)
-                    .unwrap_or(0),
-            };
-            gpu_allocations.insert(
-                task_id,
-                assigned_gpus
-                    .iter()
-                    .map(|idx| (*idx, per_gpu_reserved))
-                    .collect(),
-            );
-            drop(gpu_allocations);
+            let assigned_gpus: Vec<_> = selected.iter().map(|(id, _)| *id).collect();
+            state.gpu_allocations.lock().await.insert(task_id, selected);
             // 注入 CUDA_VISIBLE_DEVICES
             task.envs.insert(
                 "CUDA_VISIBLE_DEVICES".to_string(),

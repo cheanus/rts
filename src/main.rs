@@ -36,6 +36,24 @@ async fn main() {
                 .await
                 .unwrap_or_else(|e| eprintln!("Cannot push task: {}", e))
         }
+        cli::args::Commands::Edit {
+            ids,
+            gpu,
+            memory_gib,
+            label,
+        } => {
+            let req = server::scheme::EditRequest {
+                ids,
+                gpu,
+                memory_gib,
+                label,
+            };
+            if let Err(e) = RtsClient::new().edit(&req).await {
+                eprintln!("Edit failed: {e}");
+                std::process::exit(1);
+            }
+            println!("Updated tasks: {:?}", req.ids);
+        }
         cli::args::Commands::List => {
             let client = RtsClient::new();
             client

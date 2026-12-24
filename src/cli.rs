@@ -32,7 +32,28 @@ impl Default for RtsClient {
     }
 }
 
+fn request_summary(task: &Task) -> String {
+    let Some(req) = &task.gpu_requirement else {
+        return "-".into();
+    };
+    let mem = req.min_free_mem_bytes.map_or_else(
+        || "default".into(),
+        |b| {
+            if b < 1_073_742 {
+                return format!("{b} B");
+            }
+            let gib = format!("{:.3}", b as f64 / 1073741824.0);
+            format!("{} GiB", gib.trim_end_matches('0').trim_end_matches('.'))
+        },
+    );
+    format!("{}×{}", req.count, mem)
+}
+
 impl RtsClient {
+    pub async fn edit(&self, req: &crate::server::scheme::EditRequest) -> Result<(), CliError> {
+        self.post_success("/tasks/edit", req).await
+    }
+
     pub fn new() -> Self {
         RtsClient {
             client: reqwest::Client::new(),
@@ -124,7 +145,7 @@ impl RtsClient {
             );
         }
         println!(
-            "ID\tLabel\tStatus\tGPU\tOutput\tCommand ({}/{})",
+            "ID\tLabel\tStatus\tGPU\tRequest\tOutput\tCommand ({}/{})",
             used_slots, num_slots
         );
         // 按状态分组：运行中 → 等待 → 已结束 → 失败；组内保持 ID 升序。
@@ -142,11 +163,12 @@ impl RtsClient {
                 })
                 .unwrap_or_default();
             println!(
-                "{}\t{}\t{:?}\t{}\t{}\t{}",
+                "{}\t{}\t{:?}\t{}\t{}\t{}\t{}",
                 task_id,
                 task.label.as_deref().unwrap_or(""),
                 task.status,
                 gpu,
+                request_summary(task),
                 task.log_path.clone().unwrap_or(PathBuf::from("")).display(),
                 task.command
             )
@@ -156,10 +178,26 @@ impl RtsClient {
 
     pub async fn get_task_info(&self, task_id: u32) -> Result<(), CliError> {
         let query = TaskIdRequest { task_id };
-        let TaskInfoResponse { task, gpu_ids } = self
+        let TaskInfoResponse {
+            task,
+            gpu_ids,
+            waiting,
+            default_threshold,
+        } = self
             .get_json(&format!("/tasks/info?task_id={}", query.task_id))
             .await?;
         println!("Status: {:?}", task.status);
+        println!("GPU request (count × per GPU): {}", request_summary(&task));
+        if let Some(threshold) = default_threshold.filter(|_| {
+            task.gpu_requirement
+                .as_ref()
+                .is_some_and(|r| r.min_free_mem_bytes.is_none())
+        }) {
+            println!("Current GPU threshold: {}%", threshold * 100.0);
+        }
+        if let Some(reason) = waiting {
+            println!("Waiting for: {reason}");
+        }
         if let Some(pid) = task.pid {
             println!("PID: {}", pid);
         }
